@@ -74,10 +74,41 @@ if (fs.existsSync(envFile)) {
 }
 
 // Configuration
+const DEEPSEEK_API_KEY = process.env.DEEPSEEK_API_KEY;
+const DEEPSEEK_MODEL = process.env.DEEPSEEK_MODEL || 'deepseek-flash';
 const OPENAI_API_KEY = process.env.OPENAI_API_KEY;
 const OPENAI_MODEL = process.env.OPENAI_MODEL || 'gpt-5.6-sol';
 const GROQ_API_KEY = process.env.GROQ_API_KEY;
 const GROQ_MODEL = process.env.GROQ_MODEL || 'openai/gpt-oss-120b';
+
+function getActiveLlmConfig() {
+  if (process.env.DEEPSEEK_API_KEY || DEEPSEEK_API_KEY) {
+    return {
+      provider: 'DeepSeek',
+      model: process.env.DEEPSEEK_MODEL || DEEPSEEK_MODEL,
+      configured: true
+    };
+  }
+  if (process.env.OPENAI_API_KEY || OPENAI_API_KEY) {
+    return {
+      provider: 'OpenAI',
+      model: process.env.OPENAI_MODEL || OPENAI_MODEL,
+      configured: true
+    };
+  }
+  if (process.env.GROQ_API_KEY || GROQ_API_KEY) {
+    return {
+      provider: 'Groq',
+      model: process.env.GROQ_MODEL || GROQ_MODEL,
+      configured: true
+    };
+  }
+  return {
+    provider: 'DeepSeek',
+    model: process.env.DEEPSEEK_MODEL || DEEPSEEK_MODEL,
+    configured: false
+  };
+}
 
 // Compute SHA-256 hash of a file
 function computeSha256(filePath) {
@@ -88,6 +119,60 @@ function computeSha256(filePath) {
     stream.on('end', () => resolve(hash.digest('hex')));
     stream.on('error', err => reject(err));
   });
+}
+
+// Call DeepSeek LLM
+async function callDeepSeekLlm(userPrompt, filename) {
+  const apiKey = process.env.DEEPSEEK_API_KEY || DEEPSEEK_API_KEY;
+  const model = process.env.DEEPSEEK_MODEL || DEEPSEEK_MODEL;
+
+  if (!apiKey) {
+    throw new Error('DEEPSEEK_API_KEY is not configured');
+  }
+
+  console.log(`[${new Date().toISOString()}] [LLM] Sending prompt (${userPrompt.length} chars) from "${filename}" to DeepSeek (${model})...`);
+
+  const response = await fetch('https://api.deepseek.com/chat/completions', {
+    method: 'POST',
+    headers: {
+      'Authorization': `Bearer ${apiKey}`,
+      'Content-Type': 'application/json'
+    },
+    body: JSON.stringify({
+      model: model,
+      max_tokens: 16384,
+      stream: false,
+      messages: [
+        {
+          role: 'system',
+          content: process.env.LLM_SYSTEM_PROMPT ||
+            'You are an intelligent, helpful, and highly accurate AI assistant. The user has sent text via the XycloTooth Automated Pipeline. Carefully analyze the user prompt/document and provide a direct, comprehensive, and well-structured answer.'
+        },
+        {
+          role: 'user',
+          content: userPrompt
+        }
+      ]
+    })
+  });
+
+  const data = await response.json();
+  if (!response.ok || data.error) {
+    const errorMsg = data.error ? data.error.message : `HTTP ${response.status}: ${response.statusText}`;
+    throw new Error(`DeepSeek API error: ${errorMsg}`);
+  }
+
+  if (!data.choices || data.choices.length === 0 || !data.choices[0].message) {
+    throw new Error('DeepSeek returned empty completion choices');
+  }
+
+  const answer = data.choices[0].message.content;
+  console.log(`[${new Date().toISOString()}] [LLM] Successfully received answer (${answer.length} chars) from ${model}`);
+  return {
+    answer,
+    model: data.model || model,
+    usage: data.usage
+  };
 }
 
 // Call OpenAI LLM
@@ -144,50 +229,64 @@ async function callOpenAILlm(userPrompt, filename) {
 
 // Generate LLM answer with fallback
 async function generateLlmAnswer(content, filename) {
-  // 1. Primary: OpenAI (gpt-5.6-sol)
-  try {
-    return await callOpenAILlm(content, filename);
-  } catch (openaiErr) {
-    console.error(`[LLM] OpenAI call failed: ${openaiErr.message}`);
+  let primaryErr = null;
+  const deepseekKey = process.env.DEEPSEEK_API_KEY || DEEPSEEK_API_KEY;
 
-    // 2. Fallback: Groq if configured
-    const groqKey = process.env.GROQ_API_KEY || GROQ_API_KEY;
-    if (groqKey) {
-      try {
-        console.log(`[LLM] Attempting fallback to Groq (${GROQ_MODEL})...`);
-        const groqRes = await fetch('https://api.groq.com/openai/v1/chat/completions', {
-          method: 'POST',
-          headers: {
-            'Authorization': `Bearer ${groqKey}`,
-            'Content-Type': 'application/json'
-          },
-          body: JSON.stringify({
-            model: process.env.GROQ_MODEL || GROQ_MODEL,
-            messages: [
-              {
-                role: 'system',
-                content: 'You are an intelligent AI assistant. Provide a direct, comprehensive, and accurate answer to the user prompt.'
-              },
-              { role: 'user', content: content }
-            ]
-          })
-        });
-        const groqData = await groqRes.json();
-        if (groqRes.ok && groqData.choices && groqData.choices[0]?.message?.content) {
-          console.log(`[LLM] Groq fallback answered successfully (${groqData.choices[0].message.content.length} chars)`);
-          return {
-            answer: groqData.choices[0].message.content,
-            model: groqData.model || GROQ_MODEL,
-            usage: groqData.usage
-          };
-        }
-      } catch (groqErr) {
-        console.error(`[LLM] Groq fallback error: ${groqErr.message}`);
-      }
+  // 1. Primary: DeepSeek if configured
+  if (deepseekKey) {
+    try {
+      return await callDeepSeekLlm(content, filename);
+    } catch (dsErr) {
+      primaryErr = dsErr;
+      console.error(`[LLM] DeepSeek call failed: ${dsErr.message}`);
     }
-
-    throw openaiErr;
+  } else {
+    // Legacy primary: OpenAI if DeepSeek is not configured
+    try {
+      return await callOpenAILlm(content, filename);
+    } catch (openaiErr) {
+      primaryErr = openaiErr;
+      console.error(`[LLM] OpenAI call failed: ${openaiErr.message}`);
+    }
   }
+
+  // 2. Fallback: Groq if configured
+  const groqKey = process.env.GROQ_API_KEY || GROQ_API_KEY;
+  if (groqKey) {
+    try {
+      console.log(`[LLM] Attempting fallback to Groq (${GROQ_MODEL})...`);
+      const groqRes = await fetch('https://api.groq.com/openai/v1/chat/completions', {
+        method: 'POST',
+        headers: {
+          'Authorization': `Bearer ${groqKey}`,
+          'Content-Type': 'application/json'
+        },
+        body: JSON.stringify({
+          model: process.env.GROQ_MODEL || GROQ_MODEL,
+          messages: [
+            {
+              role: 'system',
+              content: 'You are an intelligent AI assistant. Provide a direct, comprehensive, and accurate answer to the user prompt.'
+            },
+            { role: 'user', content: content }
+          ]
+        })
+      });
+      const groqData = await groqRes.json();
+      if (groqRes.ok && groqData.choices && groqData.choices[0]?.message?.content) {
+        console.log(`[LLM] Groq fallback answered successfully (${groqData.choices[0].message.content.length} chars)`);
+        return {
+          answer: groqData.choices[0].message.content,
+          model: groqData.model || GROQ_MODEL,
+          usage: groqData.usage
+        };
+      }
+    } catch (groqErr) {
+      console.error(`[LLM] Groq fallback error: ${groqErr.message}`);
+    }
+  }
+
+  throw primaryErr || new Error('No LLM provider configured');
 }
 
 // Health check endpoints (compatible with Render, load balancers, and clients)
@@ -195,11 +294,7 @@ app.get(['/', '/healthz', '/api/health'], (req, res) => {
   res.status(200).json({
     status: 'healthy',
     service: 'XycloTooth Automated Text File Bridge Server',
-    llm: {
-      provider: 'OpenAI',
-      model: process.env.OPENAI_MODEL || OPENAI_MODEL,
-      configured: Boolean(process.env.OPENAI_API_KEY || OPENAI_API_KEY)
-    },
+    llm: getActiveLlmConfig(),
     timestamp: new Date().toISOString()
   });
 });
@@ -236,7 +331,7 @@ app.post('/api/upload', authenticate, upload.single('file'), async (req, res) =>
 
     // Call LLM with user content
     let responseContent;
-    let modelUsed = process.env.OPENAI_MODEL || OPENAI_MODEL;
+    let modelUsed = getActiveLlmConfig().model;
 
     try {
       const llmResult = await generateLlmAnswer(content, originalName);
